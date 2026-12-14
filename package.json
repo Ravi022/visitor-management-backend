@@ -2,9 +2,11 @@
   "name": "vms-backend",
   "version": "1.0.0",
   "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "dev": "nodemon index.js"
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
   },
   "author": "",
   "license": "ISC",
@@ -21,7 +23,7 @@
     "mongoose": "^8.15.0",
     "multer": "^2.0.0",
     "nodemailer": "^7.0.3",
-    "puppeteer": "^24.9.0",
+    "pdf-lib": "^1.17.1",
     "qrcode": "^1.5.4",
     "twilio": "^5.6.1"
   }

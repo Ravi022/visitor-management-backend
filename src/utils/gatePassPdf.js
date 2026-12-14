@@ -1,164 +1,312 @@
-import puppeteer from "puppeteer";
+import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import QRCode from "qrcode";
 import { formatDisplayName, formatEntryCode } from "./notices.js";
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+const A4 = [595.28, 841.89];
+const MARGIN = 40;
+
+const NAVY = rgb(31 / 255, 78 / 255, 121 / 255);
+const INK = rgb(28 / 255, 40 / 255, 51 / 255);
+const MUTED = rgb(92 / 255, 107 / 255, 122 / 255);
+const BODY = rgb(61 / 255, 76 / 255, 92 / 255);
+const HAIRLINE = rgb(230 / 255, 237 / 255, 244 / 255);
+const BORDER = rgb(213 / 255, 222 / 255, 232 / 255);
+const PHOTO_BG = rgb(230 / 255, 237 / 255, 244 / 255);
+const WHITE = rgb(1, 1, 1);
+
+const NOTE =
+  "Present this pass at the gate. Security will scan the QR code. If the code cannot be scanned, give them the entry code printed above. This pass is valid only until the date shown.";
+
+function winAnsi(font, value) {
+  const input = String(value ?? "");
+  let out = "";
+  for (const char of input) {
+    if (char === "\n" || char === "\r" || char === "\t") {
+      out += " ";
+      continue;
+    }
+    try {
+      font.encodeText(char);
+      out += char;
+    } catch {
+      out += char === "\u2014" || char === "\u2013" ? "-" : "?";
+    }
+  }
+  return out.replace(/\s+/g, " ").trim();
 }
 
-async function imageDataUrl(url) {
-  if (!url) return "";
-  if (String(url).startsWith("data:")) return url;
+function wrapText(font, value, size, maxWidth) {
+  const words = winAnsi(font, value).split(" ").filter(Boolean);
+  if (words.length === 0) return [""];
+  const lines = [];
+  let current = "";
+  for (const word of words) {
+    const next = current ? `${current} ${word}` : word;
+    if (font.widthOfTextAtSize(next, size) <= maxWidth) {
+      current = next;
+      continue;
+    }
+    if (current) lines.push(current);
+    current = word;
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function drawCentered(page, text, { y, size, font, color, pageWidth }) {
+  const width = font.widthOfTextAtSize(text, size);
+  page.drawText(text, {
+    x: (pageWidth - width) / 2,
+    y,
+    size,
+    font,
+    color,
+  });
+}
+
+async function loadPhoto(url) {
+  if (!url) return null;
   try {
+    if (String(url).startsWith("data:")) {
+      const match = String(url).match(/^data:([^;,]+)?(;base64)?,(.*)$/s);
+      if (!match) return null;
+      const type = match[1] || "";
+      const bytes = match[2]
+        ? Buffer.from(match[3], "base64")
+        : Buffer.from(decodeURIComponent(match[3]));
+      return { bytes: new Uint8Array(bytes), type };
+    }
     const response = await fetch(url);
-    if (!response.ok) return "";
-    const type = response.headers.get("content-type") || "image/jpeg";
-    const buffer = Buffer.from(await response.arrayBuffer());
-    return `data:${type};base64,${buffer.toString("base64")}`;
+    if (!response.ok) return null;
+    const type = response.headers.get("content-type") || "";
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return { bytes, type };
   } catch {
-    return "";
+    return null;
   }
 }
 
-function renderPassHtml({
-  photo,
-  name,
-  organization,
-  host,
-  visitWhen,
-  validUntil,
-  passNumber,
-  entryCode,
-  qrDataUrl,
-}) {
-  const photoBlock = photo
-    ? `<img src="${photo}" alt="" style="width:92px;height:92px;object-fit:cover;border-radius:6px;border:1px solid #d5dee8;" />`
-    : `<div style="width:92px;height:92px;border:1px solid #d5dee8;background:#e6edf4;"></div>`;
+async function embedPhoto(doc, photo) {
+  if (!photo?.bytes?.length) return null;
+  const type = photo.type.toLowerCase();
+  const isPng = type.includes("png") || photo.bytes[0] === 0x89;
+  const isJpeg =
+    type.includes("jpeg") || type.includes("jpg") || photo.bytes[0] === 0xff;
+  try {
+    if (isPng) return await doc.embedPng(photo.bytes);
+    if (isJpeg) return await doc.embedJpg(photo.bytes);
+    return null;
+  } catch {
+    return null;
+  }
+}
 
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: Arial, Helvetica, sans-serif;
-      color: #1c2833;
-      background: #ffffff;
-    }
-    .sheet { padding: 8px 4px; }
-    .banner {
-      background: #1f4e79;
-      color: #ffffff;
-      padding: 18px 22px;
-    }
-    .company { font-size: 12px; letter-spacing: 0.04em; }
-    .title { margin-top: 4px; font-size: 26px; font-weight: 700; }
-    .card { border: 1px solid #d5dee8; border-top: 0; padding: 22px; }
-    .who { display: flex; gap: 18px; align-items: center; }
-    .name { margin: 0; font-size: 28px; line-height: 1.15; }
-    .org { margin: 6px 0 0; color: #3d4c5c; font-size: 15px; }
-    table.details { width: 100%; border-collapse: collapse; margin-top: 18px; }
-    table.details td { padding: 8px 0; border-bottom: 1px solid #e6edf4; font-size: 15px; }
-    table.details td:first-child { width: 140px; color: #5c6b7a; }
-    .pass-label { margin: 22px 0 4px; font-size: 12px; color: #5c6b7a; }
-    .pass-number { margin: 0; font-size: 36px; letter-spacing: 0.04em; font-weight: 700; }
-    .qr-wrap { margin-top: 18px; text-align: center; }
-    .qr-wrap img { width: 240px; height: 240px; }
-    .code-label { margin: 8px 0 4px; font-size: 12px; color: #5c6b7a; }
-    .code {
-      margin: 0;
-      font-family: "Courier New", Courier, monospace;
-      font-size: 20px;
-      letter-spacing: 0.08em;
-      font-weight: 700;
-    }
-    .note {
-      margin-top: 22px;
-      padding-top: 14px;
-      border-top: 1px solid #e6edf4;
-      font-size: 13px;
-      line-height: 1.45;
-      color: #3d4c5c;
-    }
-  </style>
-</head>
-<body>
-  <div class="sheet">
-    <div class="banner">
-      <div class="company">Your Company</div>
-      <div class="title">Visitor gate pass</div>
-    </div>
-    <div class="card">
-      <div class="who">
-        ${photoBlock}
-        <div>
-          <p class="name">${escapeHtml(name)}</p>
-          <p class="org">${escapeHtml(organization || "Visitor")}</p>
-        </div>
-      </div>
-      <table class="details">
-        <tr><td>Host</td><td>${escapeHtml(host)}</td></tr>
-        <tr><td>Visit</td><td>${escapeHtml(visitWhen)}</td></tr>
-        <tr><td>Valid until</td><td>${escapeHtml(validUntil)}</td></tr>
-      </table>
-      <p class="pass-label">PASS NUMBER</p>
-      <p class="pass-number">${escapeHtml(passNumber)}</p>
-      <div class="qr-wrap">
-        <img src="${qrDataUrl}" alt="QR code" />
-        <p class="code-label">ENTRY CODE</p>
-        <p class="code">${escapeHtml(entryCode)}</p>
-      </div>
-      <p class="note">
-        Present this pass at the gate. Security will scan the QR code.
-        If the code cannot be scanned, give them the entry code printed above.
-        This pass is valid only until the date shown.
-      </p>
-    </div>
-  </div>
-</body>
-</html>`;
+function drawPhoto(page, image, x, y, size) {
+  page.drawRectangle({
+    x,
+    y,
+    width: size,
+    height: size,
+    color: PHOTO_BG,
+    borderColor: BORDER,
+    borderWidth: 1,
+  });
+  if (!image) return;
+  const scale = Math.min(size / image.width, size / image.height);
+  const width = image.width * scale;
+  const height = image.height * scale;
+  page.drawImage(image, {
+    x: x + (size - width) / 2,
+    y: y + (size - height) / 2,
+    width,
+    height,
+  });
 }
 
 export async function buildGatePassPdf(details) {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage(A4);
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const courier = await doc.embedFont(StandardFonts.CourierBold);
+
+  const pageWidth = A4[0];
+  const left = MARGIN;
+  const contentWidth = pageWidth - MARGIN * 2;
+  const pad = 18;
+  const innerLeft = left + pad;
+  const innerWidth = contentWidth - pad * 2;
+
+  const name = formatDisplayName(details.name);
+  const organization = details.organization || "";
+  const host = formatDisplayName(details.host);
   const entryCode = formatEntryCode(details.qrCode);
-  const qrDataUrl = await QRCode.toDataURL(details.qrCode, {
+  const qrPng = await QRCode.toBuffer(String(details.qrCode ?? ""), {
+    type: "png",
     width: 640,
     margin: 1,
     errorCorrectionLevel: "H",
   });
-  const photo = await imageDataUrl(details.photoUrl);
-  const html = renderPassHtml({
-    photo,
-    name: formatDisplayName(details.name),
-    organization: details.organization || "",
-    host: formatDisplayName(details.host),
-    visitWhen: details.visitWhen,
-    validUntil: details.validUntil,
-    passNumber: String(details.passNumber),
-    entryCode,
-    qrDataUrl,
+  const qrImage = await doc.embedPng(qrPng);
+  const photoImage = await embedPhoto(doc, await loadPhoto(details.photoUrl));
+
+  let top = A4[1] - MARGIN;
+  const bannerHeight = 68;
+  page.drawRectangle({
+    x: left,
+    y: top - bannerHeight,
+    width: contentWidth,
+    height: bannerHeight,
+    color: NAVY,
+  });
+  page.drawText("Your Company", {
+    x: innerLeft,
+    y: top - 26,
+    size: 10,
+    font,
+    color: WHITE,
+  });
+  page.drawText("Visitor gate pass", {
+    x: innerLeft,
+    y: top - 50,
+    size: 22,
+    font: bold,
+    color: WHITE,
   });
 
-  const browser = await puppeteer.launch({
-    headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox"],
-  });
-  try {
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: "load" });
-    const pdf = await page.pdf({
-      format: "A4",
-      printBackground: true,
-      margin: { top: "14mm", right: "14mm", bottom: "14mm", left: "14mm" },
-    });
-    return Buffer.from(pdf);
-  } finally {
-    await browser.close();
+  const cardTop = top - bannerHeight;
+  let cursor = cardTop - pad;
+  const photoSize = 72;
+  drawPhoto(page, photoImage, innerLeft, cursor - photoSize, photoSize);
+
+  const textX = innerLeft + photoSize + 14;
+  const textWidth = left + contentWidth - pad - textX;
+  const nameLines = wrapText(bold, name, 20, textWidth).slice(0, 2);
+  let nameY = cursor - 22;
+  for (const line of nameLines) {
+    page.drawText(line, { x: textX, y: nameY, size: 20, font: bold, color: INK });
+    nameY -= 24;
   }
+  const orgLine = wrapText(font, organization || "Visitor", 11, textWidth)[0];
+  page.drawText(orgLine, {
+    x: textX,
+    y: cursor - photoSize + 8,
+    size: 11,
+    font,
+    color: BODY,
+  });
+
+  cursor = cursor - photoSize - 16;
+  const rows = [
+    ["Host", host],
+    ["Visit", details.visitWhen],
+    ["Valid until", details.validUntil],
+  ];
+  for (const [label, value] of rows) {
+    const valueLines = wrapText(font, value, 11, innerWidth - 120);
+    const baseline = cursor - 16;
+    page.drawText(label, {
+      x: innerLeft,
+      y: baseline,
+      size: 11,
+      font,
+      color: MUTED,
+    });
+    let valueY = baseline;
+    for (const line of valueLines) {
+      page.drawText(line, {
+        x: innerLeft + 120,
+        y: valueY,
+        size: 11,
+        font,
+        color: INK,
+      });
+      valueY -= 14;
+    }
+    const used = Math.max(24, 10 + valueLines.length * 14);
+    cursor -= used;
+    page.drawLine({
+      start: { x: innerLeft, y: cursor },
+      end: { x: innerLeft + innerWidth, y: cursor },
+      thickness: 0.6,
+      color: HAIRLINE,
+    });
+  }
+
+  cursor -= 18;
+  page.drawText("PASS NUMBER", {
+    x: innerLeft,
+    y: cursor - 10,
+    size: 9,
+    font,
+    color: MUTED,
+  });
+  cursor -= 32;
+  const passNumber = winAnsi(bold, details.passNumber);
+  page.drawText(passNumber, {
+    x: innerLeft,
+    y: cursor - 20,
+    size: 26,
+    font: bold,
+    color: INK,
+  });
+  cursor -= 34;
+
+  const qrSize = 180;
+  cursor -= qrSize;
+  page.drawImage(qrImage, {
+    x: left + (contentWidth - qrSize) / 2,
+    y: cursor,
+    width: qrSize,
+    height: qrSize,
+  });
+
+  cursor -= 18;
+  drawCentered(page, "ENTRY CODE", {
+    y: cursor - 10,
+    size: 9,
+    font,
+    color: MUTED,
+    pageWidth,
+  });
+  cursor -= 26;
+  drawCentered(page, winAnsi(courier, entryCode), {
+    y: cursor - 12,
+    size: 14,
+    font: courier,
+    color: INK,
+    pageWidth,
+  });
+  cursor -= 28;
+
+  page.drawLine({
+    start: { x: innerLeft, y: cursor },
+    end: { x: innerLeft + innerWidth, y: cursor },
+    thickness: 0.6,
+    color: HAIRLINE,
+  });
+  cursor -= 14;
+  const noteLines = wrapText(font, NOTE, 10, innerWidth);
+  for (const line of noteLines) {
+    page.drawText(line, {
+      x: innerLeft,
+      y: cursor - 12,
+      size: 10,
+      font,
+      color: BODY,
+    });
+    cursor -= 14;
+  }
+
+  const cardBottom = cursor - pad;
+  page.drawRectangle({
+    x: left,
+    y: cardBottom,
+    width: contentWidth,
+    height: cardTop - cardBottom,
+    borderColor: BORDER,
+    borderWidth: 1,
+  });
+
+  return Buffer.from(await doc.save());
 }
